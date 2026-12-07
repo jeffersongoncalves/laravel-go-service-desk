@@ -2,6 +2,10 @@
 
 # Laravel Go Service Desk
 
+[![Release](https://img.shields.io/github/v/release/jeffersongoncalves/laravel-go-service-desk?style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-service-desk/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-service-desk/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-service-desk/actions/workflows/tests.yml)
+[![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-service-desk?style=flat-square)](LICENSE.md)
+
 IT service desk for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments, attachments, watchers, tags and an audit history; SLA policies with per-priority targets on business hours schedules (timezones, holidays, pauses, breach and near-breach checks); a service catalog with request forms and approvals; and a versioned knowledge base with feedback and ticket suggestions. Every change dispatches an event.
 
 Go port of [jeffersongoncalves/laravel-service-desk](https://github.com/jeffersongoncalves/laravel-service-desk). Every operation returns an `error`; where the PHP package returns `null` on failure, this one returns an error. A disallowed status change, file, form or approval is a `*web.Error` with status 422; a requester changing a ticket they may not is a 403.
