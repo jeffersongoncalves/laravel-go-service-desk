@@ -150,13 +150,14 @@ type Ticket struct {
 	// Status is a TicketStatus value; read it with CurrentStatus.
 	Status string
 	// Priority is a TicketPriority value; read it with CurrentPriority.
-	Priority      string
-	Source        string
-	AppKey        *string
-	SLAPolicyID   *int64 `db:"sla_policy_id"`
-	ClosedAt      *time.Time
-	DueAt         *time.Time
-	LastRepliedAt *time.Time
+	Priority       string
+	Source         string
+	EmailMessageID *string
+	AppKey         *string
+	SLAPolicyID    *int64 `db:"sla_policy_id"`
+	ClosedAt       *time.Time
+	DueAt          *time.Time
+	LastRepliedAt  *time.Time
 	// Metadata holds the requester and app snapshots, suggested_articles, plus anything the app
 	// adds.
 	Metadata  *db.JSON[map[string]any]
@@ -197,11 +198,12 @@ type TicketComment struct {
 	AuthorID   *string
 	Body       string
 	// CommentType is a CommentType value.
-	CommentType string
-	IsInternal  bool
-	Metadata    *db.JSON[map[string]any]
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	CommentType    string
+	IsInternal     bool
+	EmailMessageID *string
+	Metadata       *db.JSON[map[string]any]
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
 }
 
 func (TicketComment) TableName() string { return "service_desk_ticket_comments" }

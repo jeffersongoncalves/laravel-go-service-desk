@@ -6,7 +6,7 @@
 [![Tests](https://img.shields.io/github/actions/workflow/status/jeffersongoncalves/laravel-go-service-desk/tests.yml?branch=main&label=tests&style=flat-square)](https://github.com/jeffersongoncalves/laravel-go-service-desk/actions/workflows/tests.yml)
 [![License](https://img.shields.io/github/license/jeffersongoncalves/laravel-go-service-desk?style=flat-square)](LICENSE.md)
 
-IT service desk for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments, attachments, watchers, tags and an audit history; SLA policies with per-priority targets on business hours schedules (timezones, holidays, pauses, breach and near-breach checks); a service catalog with request forms and approvals; and a versioned knowledge base with feedback and ticket suggestions. Every change dispatches an event.
+IT service desk for [Laravel for Go](https://go.laravel.com): tickets with departments, categories, comments, attachments, watchers, tags and an audit history; SLA policies with per-priority targets on business hours schedules (timezones, holidays, pauses, breach and near-breach checks); a service catalog with request forms and approvals; a versioned knowledge base with feedback and ticket suggestions; canned responses, escalation rules, inbound email (Mailgun, SendGrid, Resend, Postmark) and a signed HTTP API for satellite apps. Every change dispatches an event.
 
 Go port of [jeffersongoncalves/laravel-service-desk](https://github.com/jeffersongoncalves/laravel-service-desk). Every operation returns an `error`; where the PHP package returns `null` on failure, this one returns an error. A disallowed status change, file, form or approval is a `*web.Error` with status 422; a requester changing a ticket they may not is a 403.
 
@@ -26,11 +26,13 @@ laravel.Options{
 }
 ```
 
-`Register` adds the migration (26 `service_desk_*` tables) and two commands. Schedule them in the app:
+`Register` adds the migrations (30 `service_desk_*` tables), four commands, the inbound email job, the webhook routes and, with `APIClients`, the ticket API. Schedule the commands in the app:
 
 ```go
 s.Command("service-desk:check-sla-breaches").EveryFiveMinutes()
 s.Command("service-desk:close-stale").Daily()
+s.Command("service-desk:process-escalations").EveryFiveMinutes()
+s.Command("service-desk:clean-emails").Daily()
 ```
 
 ## Configuration
@@ -48,8 +50,16 @@ s.Command("service-desk:close-stale").Daily()
 | `SERVICE_DESK_CATALOG_AUTO_TICKET` | `true` | Service requests open a ticket |
 | `SERVICE_DESK_KB_ENABLED` | `true` | Knowledge base suggestions on tickets |
 | `SERVICE_DESK_KB_VERSIONING` | `true` | Article edits are saved as versions |
+| `SERVICE_DESK_MAILGUN_SIGNING_KEY` | | Mailgun webhook signing key |
+| `SERVICE_DESK_SENDGRID_WEBHOOK_USERNAME` / `_PASSWORD` | | Basic auth of the SendGrid Inbound Parse URL |
+| `SERVICE_DESK_POSTMARK_WEBHOOK_USERNAME` / `_PASSWORD` | | Basic auth of the Postmark inbound URL |
+| `SERVICE_DESK_RESEND_WEBHOOK_SECRET` | | Resend (Svix) signing secret, `whsec_...` |
+| `SERVICE_DESK_RESEND_API_KEY` | `RESEND_API_KEY` | Fetches the body Resend's webhook leaves out |
+| `SERVICE_DESK_STORE_RAW_PAYLOAD` | `false` | Keep the webhook body on the inbound email |
+| `SERVICE_DESK_API_TOLERANCE` | `300` | Seconds a signed API request's timestamp may drift |
+| `SERVICE_DESK_API_URL` / `_APP_KEY` / `_SECRET` / `_TIMEOUT` | timeout `10` | Satellite side: the central API and this app's credentials |
 
-The rest (reference prefix `SD`, attachment path, allowed extensions, 10 MB limit, statuses that pause the SLA, `OnHold` by default) is set in code: `sd.New(func(cfg *sd.Config) { cfg.ReferencePrefix = "IT" })`.
+The rest (reference prefix `SD`, attachment path, allowed extensions, 10 MB limit, statuses that pause the SLA, `OnHold` by default, webhook prefix `service-desk/webhooks` and API prefix `service-desk/api` with a 60/min throttle, 2 MB inline API attachments, 30-day inbound retention, `APIClients`, `ResolveRequester`, `CannedVariables`, `EscalationHandlers`) is set in code: `sd.New(func(cfg *sd.Config) { cfg.ReferencePrefix = "IT" })`.
 
 ## Usage
 
@@ -135,9 +145,75 @@ ids, err := ticket.UpdateSuggestedArticles(r) // stored in metadata.suggested_ar
 article.LinkTicket(r, &ticket)
 ```
 
+### Canned responses
+
+```go
+replies, err := sd.CannedResponses(&ticket.DepartmentID).Get(r) // active, for the department + global ones
+text, err := replies[0].Render(r, ticket, &bob)
+```
+
+Placeholders: `{{ticket.reference}}`, `{{ticket.title}}`, `{{ticket.status}}`, `{{ticket.priority}}`, `{{requester.name}}`, `{{requester.email}}`, `{{operator.name}}`, `{{operator.email}}`. Add or override them with `cfg.CannedVariables`; an unknown one stays as written, so a typo shows.
+
+### Escalation rules
+
+Create `sd.EscalationRule` rows on an SLA policy: `BreachType` (`first_response`, `next_response`, `resolution`), `TriggerType` `before` (from `MinutesBefore` minutes before due until due) or `after` (`MinutesBefore` minutes after due), and an `Action`:
+
+| Action | `ActionConfig` | Does |
+|---|---|---|
+| `notify` | `notify_users` | Nothing itself: listen to `EscalationTriggered` and notify |
+| `reassign` | `assign_to_type`, `assign_to_id` | Assigns the ticket |
+| `change_priority` | `priority` | Changes the priority |
+| `custom` | `handler` | Runs `cfg.EscalationHandlers[handler]` |
+
+`service-desk:process-escalations` (or `sd.ProcessEscalations`) fires each rule once per ticket, logging an `escalated` history entry.
+
+### Inbound email
+
+Point the provider at `POST /service-desk/webhooks/{mailgun,sendgrid,resend,postmark}`. Each route fails closed (403) until its secret is set. An email is stored once per Message-ID and a queued `ProcessInboundEmail` job turns it into a reply (matched by In-Reply-To, References, then a reference number in the subject) or a new ticket with source `email`, in the department of the `sd.EmailChannel` it was sent to, else a department whose email is a recipient, else the first active one. Bodies are stored as escaped text. An email from an unknown sender is ignored. Tell the package who the sender is:
+
+```go
+sd.New(func(cfg *sd.Config) {
+	cfg.ResolveRequester = func(ctx context.Context, email, name string) (*sd.Actor, error) {
+		user, err := model.Query[User]().WhereEq("email", email).First(ctx)
+		if db.IsNotFound(err) {
+			return nil, nil
+		}
+		a := sd.NewActor("User", user.ID).Named(user.Name, user.Email)
+		return &a, err
+	}
+})
+```
+
+There is no IMAP poller: feed messages from any other source with `sd.StoreInbound(ctx, "imap", sd.InboundMessage{...})`.
+
+### Ticket API for satellite apps
+
+An app without the service desk database reaches a central one over signed HTTP. On the central app, list the satellites:
+
+```go
+cfg.APIClients = map[string]sd.APIClient{
+	"portal": {Secrets: []string{current, previous}, ActorTypes: []string{"PortalUser"}},
+}
+```
+
+That adds `/service-desk/api`: `GET|POST tickets`, `GET tickets/by-reference?reference=`, `GET|PATCH tickets/{uuid}`, `POST tickets/{uuid}/status` (open or closed only), `POST tickets/{uuid}/comments` (public replies only), `GET|POST tickets/{uuid}/attachments`, `GET tickets/{uuid}/attachments/{uuid}`, `GET departments`, `GET departments/{id}/categories`. Each request is signed with HMAC-SHA256 over the app key, method, request URI, timestamp, nonce and body hash (`sd.Signature`); a stale timestamp, a reused nonce or a wrong signature is one generic 401. A satellite only sees its own tickets (another app's are 404) and may only act as its `ActorTypes`.
+
+On the satellite, set `SERVICE_DESK_API_URL` (`https://desk.example.com/service-desk/api`), `SERVICE_DESK_API_APP_KEY` and `SERVICE_DESK_API_SECRET`, then:
+
+```go
+remote := sd.RemoteFrom(r)
+ticket, err := remote.OpenTicket(r, pat, sd.NewRemoteTicket{DepartmentID: 1, Title: "Printer", Description: "Jammed"})
+mine, page, err := remote.Tickets(r, pat, "", 1, 15)
+remote.Reply(r, pat, ticket.UUID, "Any news?")
+remote.Attach(r, pat, ticket.UUID, "log.txt", "text/plain", contents)
+remote.ChangeStatus(r, pat, ticket.UUID, sd.Closed)
+```
+
+A non-2xx answer is an `*sd.APIError` with its status.
+
 ### Events
 
-`TicketCreated`, `TicketStatusChanged`, `TicketPriorityChanged`, `TicketAssigned`, `TicketUnassigned`, `TicketClosed`, `TicketReopened`, `TicketTagsChanged`, `CommentAdded`, `AttachmentAdded`, `AttachmentRemoved`, `SLAApplied`, `SLABreached`, `SLANearBreach`, `ServiceRequestCreated`, `ServiceRequestStatusChanged`, `ApprovalRequested`, `ApprovalDecisionMade`, `ArticleCreated`, `ArticlePublished`, `ArticleFeedbackReceived`.
+`TicketCreated`, `TicketStatusChanged`, `TicketPriorityChanged`, `TicketAssigned`, `TicketUnassigned`, `TicketClosed`, `TicketReopened`, `TicketTagsChanged`, `CommentAdded`, `AttachmentAdded`, `AttachmentRemoved`, `SLAApplied`, `SLABreached`, `SLANearBreach`, `ServiceRequestCreated`, `ServiceRequestStatusChanged`, `ApprovalRequested`, `ApprovalDecisionMade`, `ArticleCreated`, `ArticlePublished`, `ArticleFeedbackReceived`, `EscalationTriggered`, `InboundEmailReceived`, `InboundEmailProcessed`.
 
 ## Testing
 

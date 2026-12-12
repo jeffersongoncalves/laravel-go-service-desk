@@ -11,8 +11,14 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
+	"time"
 
 	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/middleware"
+	"go.laravel.com/rate"
+	"go.laravel.com/routing"
 	"go.laravel.com/web"
 )
 
@@ -147,6 +153,7 @@ const (
 	ActionSLABreached          HistoryAction = "sla_breached"
 	ActionServiceRequestLinked HistoryAction = "service_request_linked"
 	ActionArticleLinked        HistoryAction = "article_linked"
+	ActionEscalated            HistoryAction = "escalated"
 )
 
 // SLABreachType is which SLA clock ran out.
@@ -263,6 +270,53 @@ type Config struct {
 	KBEnabled bool
 	// KBVersioning is SERVICE_DESK_KB_VERSIONING, default true.
 	KBVersioning bool
+
+	// CannedVariables resolves extra {{name}} placeholders of canned responses (and may override
+	// the built-in ones).
+	CannedVariables map[string]CannedVariable
+	// EscalationHandlers run custom escalation rules, by their action_config handler name.
+	EscalationHandlers map[string]EscalationHandler
+
+	// ResolveRequester finds who sent an inbound email. nil, or a nil Actor, ignores the email.
+	ResolveRequester func(ctx context.Context, email, name string) (*Actor, error)
+	// WebhookPrefix is where the inbound routes live (POST <prefix>/mailgun|sendgrid|resend|
+	// postmark), default service-desk/webhooks; "" = no routes. Each fails closed (403) until its
+	// secret is set.
+	WebhookPrefix string
+	// WebhookRateLimit is requests per minute per client on the webhook and API routes, default 60
+	// (0 = off).
+	WebhookRateLimit int
+	// MailgunSigningKey is SERVICE_DESK_MAILGUN_SIGNING_KEY.
+	MailgunSigningKey string
+	// SendGridWebhookUsername/Password are SERVICE_DESK_SENDGRID_WEBHOOK_USERNAME/PASSWORD.
+	SendGridWebhookUsername, SendGridWebhookPassword string
+	// PostmarkWebhookUsername/Password are SERVICE_DESK_POSTMARK_WEBHOOK_USERNAME/PASSWORD.
+	PostmarkWebhookUsername, PostmarkWebhookPassword string
+	// ResendWebhookSecret is SERVICE_DESK_RESEND_WEBHOOK_SECRET (Svix, whsec_...).
+	ResendWebhookSecret string
+	// ResendAPIKey is SERVICE_DESK_RESEND_API_KEY (or RESEND_API_KEY): fetches the body Resend's
+	// webhook leaves out.
+	ResendAPIKey string
+	// StoreRawPayload is SERVICE_DESK_STORE_RAW_PAYLOAD: keep the webhook body on the email.
+	StoreRawPayload bool
+	// InboundRetentionDays is how long service-desk:clean-emails keeps processed emails, default 30.
+	InboundRetentionDays int
+
+	// APIClients are the satellite apps allowed on the signed ticket API, by app key. None = no
+	// API routes.
+	APIClients map[string]APIClient
+	// APIPrefix is where the API routes live, default service-desk/api.
+	APIPrefix string
+	// APITolerance is SERVICE_DESK_API_TOLERANCE: how far a request's timestamp may drift, default
+	// 5 minutes. Each nonce is accepted once.
+	APITolerance time.Duration
+	// MaxInlineAttachmentKB caps a base64 attachment sent over the API, default 2048.
+	MaxInlineAttachmentKB int
+
+	// APIURL, APIAppKey, APISecret and APITimeout (SERVICE_DESK_API_URL, _APP_KEY, _SECRET,
+	// _TIMEOUT in seconds, default 10) are the satellite side: see Remote.
+	APIURL, APIAppKey, APISecret string
+	APITimeout                   time.Duration
 }
 
 // DefaultConfig is the config without env vars.
@@ -270,7 +324,9 @@ func DefaultConfig() Config {
 	return Config{ReferencePrefix: "SD", AllowReopen: true, AttachmentDisk: "local", AttachmentPath: "service-desk/attachments",
 		AllowedExtensions: []string{"jpg", "jpeg", "png", "gif", "pdf", "doc", "docx", "xls", "xlsx", "csv", "txt", "zip"},
 		MaxFileSizeKB:     10240, SLAEnabled: true, SLAAutoApply: true, NearBreachMinutes: 30,
-		PauseOnStatuses: []TicketStatus{OnHold}, CatalogAutoTicket: true, KBEnabled: true, KBVersioning: true}
+		PauseOnStatuses: []TicketStatus{OnHold}, CatalogAutoTicket: true, KBEnabled: true, KBVersioning: true,
+		WebhookPrefix: "service-desk/webhooks", WebhookRateLimit: 60, InboundRetentionDays: 30, APIPrefix: "service-desk/api",
+		APITolerance: 5 * time.Minute, MaxInlineAttachmentKB: 2048, APITimeout: 10 * time.Second}
 }
 
 // ServiceDesk is the package.
@@ -288,8 +344,9 @@ func New(configure ...func(cfg *Config)) *ServiceDesk {
 	return &ServiceDesk{configure: configure, config: cfg}
 }
 
-// Register reads SERVICE_DESK_*, adds the migration and the service-desk:* commands. Schedule
-// the commands in the app.
+// Register reads SERVICE_DESK_*, adds the migrations, the service-desk:* commands, the inbound
+// email job, the webhook routes and (with APIClients) the signed ticket API. Schedule the commands
+// in the app.
 func (s *ServiceDesk) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := DefaultConfig()
@@ -305,13 +362,41 @@ func (s *ServiceDesk) Register(app *laravel.Registrar) error {
 	cfg.CatalogAutoTicket = env.Bool("SERVICE_DESK_CATALOG_AUTO_TICKET", cfg.CatalogAutoTicket)
 	cfg.KBEnabled = env.Bool("SERVICE_DESK_KB_ENABLED", cfg.KBEnabled)
 	cfg.KBVersioning = env.Bool("SERVICE_DESK_KB_VERSIONING", cfg.KBVersioning)
+	cfg.MailgunSigningKey = env.String("SERVICE_DESK_MAILGUN_SIGNING_KEY", "")
+	cfg.SendGridWebhookUsername = env.String("SERVICE_DESK_SENDGRID_WEBHOOK_USERNAME", "")
+	cfg.SendGridWebhookPassword = env.String("SERVICE_DESK_SENDGRID_WEBHOOK_PASSWORD", "")
+	cfg.PostmarkWebhookUsername = env.String("SERVICE_DESK_POSTMARK_WEBHOOK_USERNAME", "")
+	cfg.PostmarkWebhookPassword = env.String("SERVICE_DESK_POSTMARK_WEBHOOK_PASSWORD", "")
+	cfg.ResendWebhookSecret = env.String("SERVICE_DESK_RESEND_WEBHOOK_SECRET", "")
+	cfg.ResendAPIKey = env.String("SERVICE_DESK_RESEND_API_KEY", env.String("RESEND_API_KEY", ""))
+	cfg.StoreRawPayload = env.Bool("SERVICE_DESK_STORE_RAW_PAYLOAD", false)
+	cfg.APITolerance = time.Duration(env.Int("SERVICE_DESK_API_TOLERANCE", 300)) * time.Second
+	cfg.APIURL = env.String("SERVICE_DESK_API_URL", "")
+	cfg.APIAppKey = env.String("SERVICE_DESK_API_APP_KEY", "")
+	cfg.APISecret = env.String("SERVICE_DESK_API_SECRET", "")
+	cfg.APITimeout = time.Duration(env.Int("SERVICE_DESK_API_TIMEOUT", 10)) * time.Second
 	for _, c := range s.configure {
 		c(&cfg)
 	}
 	s.config = cfg
 	app.Services(s)
-	app.Migrations(Migrations...)
-	app.Commands(&CheckSLABreachesCommand{}, &CloseStaleCommand{})
+	app.Migrations(append(slices.Clone(Migrations), EmailMigrations...)...)
+	app.Commands(&CheckSLABreachesCommand{}, &CloseStaleCommand{}, &CleanEmailsCommand{}, &ProcessEscalationsCommand{})
+	app.Jobs(ProcessInboundEmail{})
+	var throttle []web.Middleware
+	if cfg.WebhookRateLimit > 0 {
+		throttle = append(throttle, middleware.Throttle{Limit: rate.PerMinute(cfg.WebhookRateLimit), Bucket: "service-desk"})
+	}
+	app.Bare(func(route *routing.Router, _ *config.Config) {
+		if prefix := strings.Trim(cfg.WebhookPrefix, "/"); prefix != "" {
+			for _, driver := range []string{"mailgun", "sendgrid", "resend", "postmark"} {
+				route.Post("/"+prefix+"/"+driver, s.inbound(driver)).Name("service-desk.webhooks." + driver).Middleware(throttle...)
+			}
+		}
+		if prefix := strings.Trim(cfg.APIPrefix, "/"); prefix != "" && len(cfg.APIClients) > 0 {
+			s.apiRoutes(route.Prefix("/"+prefix), throttle)
+		}
+	})
 	return nil
 }
 

@@ -1,6 +1,7 @@
 package servicedesk
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -64,6 +65,10 @@ type NewTicket struct {
 	// Source "" = web. The catalog uses service_request.
 	Source string
 	DueAt  *time.Time
+	// EmailMessageID is the Message-ID of the email that opened the ticket, for threading replies.
+	EmailMessageID string
+	// AppKey "" = Config.AppKey. The API sets the calling app's key.
+	AppKey string
 	// Metadata is extra metadata; requester and app are set by the package.
 	Metadata map[string]any
 }
@@ -82,9 +87,10 @@ func OpenTicket(ctx context.Context, requester Actor, n NewTicket) (Ticket, erro
 		metadata[k] = v
 	}
 	metadata["requester"] = requester.Snapshot()
-	if cfg.AppKey != "" {
-		app := map[string]any{"key": cfg.AppKey}
-		if cfg.AppName != "" {
+	appKey := cmp.Or(n.AppKey, cfg.AppKey)
+	if appKey != "" {
+		app := map[string]any{"key": appKey}
+		if cfg.AppName != "" && appKey == cfg.AppKey {
 			app["name"] = cfg.AppName
 		}
 		metadata["app"] = app
@@ -99,7 +105,7 @@ func OpenTicket(ctx context.Context, requester Actor, n NewTicket) (Ticket, erro
 	uuid := str.UUID()
 	t := Ticket{UUID: uuid, ReferenceNumber: "TMP-" + uuid, DepartmentID: n.DepartmentID, CategoryID: n.CategoryID,
 		UserType: requester.Kind, UserID: requester.ID, Title: n.Title, Description: n.Description,
-		Status: string(Open), Priority: string(priority), Source: source, AppKey: opt(cfg.AppKey),
+		Status: string(Open), Priority: string(priority), Source: source, AppKey: opt(appKey), EmailMessageID: opt(n.EmailMessageID),
 		DueAt: n.DueAt, Metadata: ptr(db.NewJSON(metadata))}
 	if err := model.Create(ctx, &t); err != nil {
 		return t, err
@@ -244,8 +250,8 @@ func (t *Ticket) Unassign(ctx context.Context, by *Actor) error {
 	return emit(ctx, TicketUnassigned{Ticket: *t, By: by})
 }
 
-func (t *Ticket) comment(ctx context.Context, author *Actor, body string, kind CommentType) (TicketComment, error) {
-	c := TicketComment{UUID: str.UUID(), TicketID: t.ID, Body: body, CommentType: string(kind), IsInternal: kind == Note}
+func (t *Ticket) comment(ctx context.Context, author *Actor, body string, kind CommentType, emailMessageID string) (TicketComment, error) {
+	c := TicketComment{UUID: str.UUID(), TicketID: t.ID, Body: body, CommentType: string(kind), IsInternal: kind == Note, EmailMessageID: opt(emailMessageID)}
 	if author != nil {
 		c.AuthorType, c.AuthorID = &author.Kind, &author.ID
 		c.Metadata = ptr(db.NewJSON(map[string]any{"author": author.Snapshot()}))
@@ -271,17 +277,17 @@ func (t *Ticket) comment(ctx context.Context, author *Actor, body string, kind C
 // Reply adds a public reply. The first one from someone other than the requester stops the SLA
 // first-response clock.
 func (t *Ticket) Reply(ctx context.Context, author Actor, body string) (TicketComment, error) {
-	return t.comment(ctx, &author, body, Reply)
+	return t.comment(ctx, &author, body, Reply, "")
 }
 
 // Note adds an internal note, never a first response.
 func (t *Ticket) Note(ctx context.Context, author Actor, body string) (TicketComment, error) {
-	return t.comment(ctx, &author, body, Note)
+	return t.comment(ctx, &author, body, Note, "")
 }
 
 // SystemComment adds a comment without an author: no event, history or last_replied_at.
 func (t *Ticket) SystemComment(ctx context.Context, body string) (TicketComment, error) {
-	return t.comment(ctx, nil, body, System)
+	return t.comment(ctx, nil, body, System, "")
 }
 
 // Comments lists comments, oldest first; internal notes only when includeInternal.

@@ -2,7 +2,10 @@ module github.com/jeffersongoncalves/laravel-go-service-desk
 
 go 1.27.4
 
-require go.laravel.com v0.2.0
+require (
+	github.com/jeffersongoncalves/laravel-go-webhook-signatures v0.1.0
+	go.laravel.com v0.3.0
+)
 
 require (
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
